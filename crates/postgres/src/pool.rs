@@ -238,6 +238,19 @@ impl DerefMut for PooledClient {
     }
 }
 
+fn format_connection_error(err: &ConnectionManagerError) -> String {
+    match err {
+        ConnectionManagerError::Postgres(e) => {
+            if let Some(db) = e.as_db_error() {
+                format!("{} ({}): {}", db.severity(), db.code().code(), db.message())
+            } else {
+                e.to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 impl bb8::ManageConnection for ConnectionManager {
     type Connection = PooledClient;
     type Error = ConnectionManagerError;
@@ -245,7 +258,7 @@ impl bb8::ManageConnection for ConnectionManager {
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
         self.connect_inner()
             .await
-            .inspect_err(|e| self.last_error.record(e.to_string()))
+            .inspect_err(|e| self.last_error.record(format_connection_error(e)))
     }
 
     async fn is_valid(
