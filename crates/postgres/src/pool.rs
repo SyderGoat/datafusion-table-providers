@@ -459,6 +459,7 @@ impl PostgresConnectionPool {
 
         let pool = bb8::Pool::builder()
             .max_size(connection_pool_size)
+            .retry_connection(false)
             .error_sink(Box::new(error_sink))
             .build(manager)
             .await

@@ -147,6 +147,7 @@ impl OracleConnectionPool {
             .unwrap_or_else(|| DEFAULT_TIMEZONE.to_string());
 
         let pool = bb8::Pool::builder()
+            .retry_connection(false)
             .max_size(
                 params
                     .get("pool_max")

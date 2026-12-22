@@ -222,6 +222,7 @@ impl MsSqlConnectionPool {
         let pool = bb8::Pool::builder()
             .max_size(pool_max)
             .min_idle(pool_min)
+            .retry_connection(false)
             .build(manager)
             .await
             .map_err(map_connection_error)?;
