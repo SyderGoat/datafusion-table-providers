@@ -79,6 +79,9 @@ pub enum Error {
     #[snafu(display("Authentication failed. Verify username and password."))]
     InvalidUsernameOrPassword { source: tokio_postgres::Error },
 
+    #[snafu(display("Authentication failed. Verify username and password.\n{message}"))]
+    InvalidCredentials { message: String },
+
     #[snafu(display("Password provider error.\n{source}"))]
     PasswordProviderError {
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -256,9 +259,21 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
-        self.connect_inner()
-            .await
-            .inspect_err(|e| self.last_error.record(format_connection_error(e)))
+        match self.connect_inner().await {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                let message = format_connection_error(&e);
+                let is_auth_error = matches!(
+                    &e,
+                    ConnectionManagerError::Postgres(pg_err)
+                        if pg_err
+                            .as_db_error()
+                            .is_some_and(|db| db.code() == &tokio_postgres::error::SqlState::INVALID_PASSWORD)
+                );
+                self.last_error.record(message, is_auth_error);
+                Err(e)
+            }
+        }
     }
 
     async fn is_valid(
@@ -722,8 +737,14 @@ fn parse_certs(buf: &[u8]) -> Result<Vec<Certificate>> {
 }
 
 #[derive(Debug)]
+struct ConnectFailure {
+    message: String,
+    is_auth_error: bool,
+}
+
+#[derive(Debug)]
 struct LastConnectError {
-    state: std::sync::Mutex<Option<(u64, String)>>,
+    state: std::sync::Mutex<Option<(u64, ConnectFailure)>>,
     seq: std::sync::atomic::AtomicU64,
     notify: tokio::sync::Notify,
 }
@@ -743,29 +764,43 @@ impl LastConnectError {
         self.seq.load(Ordering::Acquire)
     }
 
-    fn record(&self, message: String) {
+    fn record(&self, message: String, is_auth_error: bool) {
         let next = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.state.lock() {
-            *guard = Some((next, message));
+            *guard = Some((next, ConnectFailure { message, is_auth_error }));
         }
         self.notify.notify_waiters();
     }
 
-    fn latest_since(&self, start_seq: u64) -> Option<String> {
+    fn latest_since(&self, start_seq: u64) -> Option<ConnectFailure> {
         let guard = self.state.lock().ok()?;
-        guard
-            .as_ref()
-            .filter(|(seq, _)| *seq > start_seq)
-            .map(|(_, msg)| msg.clone())
+        guard.as_ref().filter(|(seq, _)| *seq > start_seq).map(|(_, f)| {
+            ConnectFailure {
+                message: f.message.clone(),
+                is_auth_error: f.is_auth_error,
+            }
+        })
     }
 
-    async fn wait_since(&self, start_seq: u64) -> String {
+    async fn wait_since(&self, start_seq: u64) -> ConnectFailure {
         loop {
             let notified = self.notify.notified();
-            if let Some(msg) = self.latest_since(start_seq) {
-                return msg;
+            if let Some(failure) = self.latest_since(start_seq) {
+                return failure;
             }
             notified.await;
+        }
+    }
+}
+
+fn map_connect_failure(failure: ConnectFailure) -> Error {
+    if failure.is_auth_error {
+        Error::InvalidCredentials {
+            message: failure.message,
+        }
+    } else {
+        Error::ConnectionAcquireError {
+            message: failure.message,
         }
     }
 }
@@ -779,15 +814,15 @@ async fn acquire_conn(
         res = pool.get_owned() => match res {
             Ok(conn) => Ok(conn),
             Err(bb8::RunError::TimedOut) => {
-                if let Some(message) = last_error.latest_since(start_seq) {
-                    Err(Error::ConnectionAcquireError { message })
+                if let Some(failure) = last_error.latest_since(start_seq) {
+                    Err(map_connect_failure(failure))
                 } else {
                     Err(map_pool_run_error(bb8::RunError::TimedOut))
                 }
             }
             Err(e) => Err(map_pool_run_error(e)),
         },
-        message = last_error.wait_since(start_seq) => Err(Error::ConnectionAcquireError { message }),
+        failure = last_error.wait_since(start_seq) => Err(map_connect_failure(failure)),
     }
 }
 

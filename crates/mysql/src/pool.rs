@@ -182,27 +182,7 @@ impl MySQLConnectionPool {
         let pool = mysql_async::Pool::new(opts);
 
         // Test the connection
-        let mut conn = pool.get_conn().await.map_err(|err| match err {
-            // In case of an incorrect user name, the error `Unknown authentication plugin 'sha256_password'` is returned.
-            // We override it with a more user-friendly error message.
-            mysql_async::Error::Driver(DriverError::UnknownAuthPlugin { .. }) => {
-                Error::InvalidUsernameOrPassword
-            }
-            mysql_async::Error::Server(server_error) => {
-                match server_error.code {
-                    // Code 1049: Server error: `ERROR 42000 (1049): Unknown database <database>
-                    1049 => Error::UnknownMySQLDatabase {
-                        message: server_error.message,
-                    },
-                    // Code 1045: Server error: ERROR 1045 (28000): Access denied for user <user> (using password: YES / NO)
-                    1045 => Error::InvalidUsernameOrPassword,
-                    _ => Error::MySQLConnectionError {
-                        source: mysql_async::Error::Server(server_error),
-                    },
-                }
-            }
-            _ => Error::MySQLConnectionError { source: err },
-        })?;
+        let mut conn = pool.get_conn().await.map_err(map_mysql_connection_error)?;
 
         let _rows: Vec<Row> = conn
             .exec("SELECT 1", Params::Empty)
@@ -241,7 +221,7 @@ impl MySQLConnectionPool {
     /// Returns an error if there is a problem creating the connection pool.
     pub async fn connect_direct(&self) -> Result<MySQLConnection> {
         let pool = Arc::clone(&self.pool);
-        let conn = pool.get_conn().await.context(MySQLConnectionSnafu)?;
+        let conn = pool.get_conn().await.map_err(map_mysql_connection_error)?;
 
         Ok(self.new_connection(conn))
     }
@@ -298,6 +278,28 @@ fn get_ssl_opts(ssl_mode: &str, rootcert_path: Option<PathBuf>) -> Option<SslOpt
     Some(opts)
 }
 
+fn map_mysql_connection_error(err: mysql_async::Error) -> Error {
+    match err {
+        // In case of an incorrect user name, the error `Unknown authentication plugin 'sha256_password'` is returned.
+        // We override it with a more user-friendly error message.
+        mysql_async::Error::Driver(DriverError::UnknownAuthPlugin { .. }) => {
+            Error::InvalidUsernameOrPassword
+        }
+        mysql_async::Error::Server(server_error) => match server_error.code {
+            // Code 1049: Server error: `ERROR 42000 (1049): Unknown database <database>
+            1049 => Error::UnknownMySQLDatabase {
+                message: server_error.message,
+            },
+            // Code 1045: Server error: ERROR 1045 (28000): Access denied for user <user> (using password: YES / NO)
+            1045 => Error::InvalidUsernameOrPassword,
+            _ => Error::MySQLConnectionError {
+                source: mysql_async::Error::Server(server_error),
+            },
+        },
+        _ => Error::MySQLConnectionError { source: err },
+    }
+}
+
 #[async_trait]
 impl DbConnectionPool<mysql_async::Conn, &'static (dyn ToValue + Sync)> for MySQLConnectionPool {
     async fn connect(
@@ -310,7 +312,7 @@ impl DbConnectionPool<mysql_async::Conn, &'static (dyn ToValue + Sync)> for MySQ
         let conn = pool
             .get_conn()
             .await
-            .context(MySQLConnectionSnafu)
+            .map_err(map_mysql_connection_error)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
         Ok(Box::new(self.new_connection(conn)))

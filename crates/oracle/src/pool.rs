@@ -45,11 +45,146 @@ pub enum Error {
         source: bb8::RunError<bb8_oracle::Error>,
     },
 
+    #[snafu(display("Authentication failed. Verify username and password.\n{message}"))]
+    InvalidCredentials { message: String },
+
+    #[snafu(display("Oracle connection failed: {message}"))]
+    ConnectionAcquireError { message: String },
+
     #[snafu(display("Missing required parameter: {param}"))]
     MissingParameter { param: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Oracle error code `ORA-01017`: invalid username/password; logon denied.
+const ORA_INVALID_USERNAME_OR_PASSWORD: i32 = 1017;
+
+#[derive(Debug)]
+struct ConnectFailure {
+    message: String,
+    is_auth_error: bool,
+}
+
+#[derive(Debug)]
+struct LastConnectError {
+    state: std::sync::Mutex<Option<(u64, ConnectFailure)>>,
+    seq: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for LastConnectError {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl LastConnectError {
+    fn current_seq(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn record(&self, message: String, is_auth_error: bool) {
+        let next = self.seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = Some((next, ConnectFailure { message, is_auth_error }));
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn latest_since(&self, start_seq: u64) -> Option<ConnectFailure> {
+        let guard = self.state.lock().ok()?;
+        guard.as_ref().filter(|(seq, _)| *seq > start_seq).map(|(_, f)| {
+            ConnectFailure {
+                message: f.message.clone(),
+                is_auth_error: f.is_auth_error,
+            }
+        })
+    }
+
+    async fn wait_since(&self, start_seq: u64) -> ConnectFailure {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(failure) = self.latest_since(start_seq) {
+                return failure;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Wrapper around `OracleConnectionManager` that records `connect()` failures so callers
+/// wake up immediately with the real error (including `ORA-01017`) instead of waiting for
+/// `bb8`'s 30s timeout.
+pub struct TrackingOracleManager {
+    inner: OracleConnectionManager,
+    last_error: Arc<LastConnectError>,
+}
+
+impl bb8::ManageConnection for TrackingOracleManager {
+    type Connection = <OracleConnectionManager as bb8::ManageConnection>::Connection;
+    type Error = <OracleConnectionManager as bb8::ManageConnection>::Error;
+
+    async fn connect(&self) -> std::result::Result<Self::Connection, Self::Error> {
+        match self.inner.connect().await {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                let is_auth_error = matches!(
+                    &e,
+                    bb8_oracle::Error::Database(db_err)
+                        if db_err.db_error().is_some_and(|d| d.code() == ORA_INVALID_USERNAME_OR_PASSWORD)
+                );
+                self.last_error.record(e.to_string(), is_auth_error);
+                Err(e)
+            }
+        }
+    }
+
+    async fn is_valid(&self, conn: &mut Self::Connection) -> std::result::Result<(), Self::Error> {
+        self.inner.is_valid(conn).await
+    }
+
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        self.inner.has_broken(conn)
+    }
+}
+
+fn map_connect_failure(failure: ConnectFailure) -> Error {
+    if failure.is_auth_error {
+        Error::InvalidCredentials {
+            message: failure.message,
+        }
+    } else {
+        Error::ConnectionAcquireError {
+            message: failure.message,
+        }
+    }
+}
+
+async fn acquire_conn(
+    pool: &bb8::Pool<TrackingOracleManager>,
+    last_error: &LastConnectError,
+) -> Result<OraclePooledConnection> {
+    let start_seq = last_error.current_seq();
+    tokio::select! {
+        res = pool.get_owned() => match res {
+            Ok(conn) => Ok(conn),
+            Err(bb8::RunError::TimedOut) => {
+                if let Some(failure) = last_error.latest_since(start_seq) {
+                    Err(map_connect_failure(failure))
+                } else {
+                    Err(Error::PoolRunError { source: bb8::RunError::TimedOut })
+                }
+            }
+            Err(e) => Err(Error::PoolRunError { source: e }),
+        },
+        failure = last_error.wait_since(start_seq) => Err(map_connect_failure(failure)),
+    }
+}
 
 /// Customizer that sets session timezone on connection acquire.
 /// This ensures consistent timestamp handling across all connections.
@@ -84,7 +219,8 @@ impl CustomizeConnection<Arc<Connection>, bb8_oracle::Error> for SetTimezoneCust
 }
 
 pub struct OracleConnectionPool {
-    pool: Arc<bb8::Pool<OracleConnectionManager>>,
+    pool: Arc<bb8::Pool<TrackingOracleManager>>,
+    last_error: Arc<LastConnectError>,
     schemas: Arc<TableSchemas>,
 }
 
@@ -139,6 +275,11 @@ impl OracleConnectionPool {
         );
 
         let manager = OracleConnectionManager::from_connector(connector);
+        let last_error = Arc::new(LastConnectError::default());
+        let tracking_manager = TrackingOracleManager {
+            inner: manager,
+            last_error: Arc::clone(&last_error),
+        };
 
         // Get timezone setting (default to UTC for consistent timestamp handling)
         let timezone = params
@@ -155,12 +296,13 @@ impl OracleConnectionPool {
                     .unwrap_or(DEFAULT_POOL_MAX_SIZE),
             )
             .connection_customizer(Box::new(SetTimezoneCustomizer { timezone }))
-            .build(manager)
+            .build(tracking_manager)
             .await
             .map_err(|e| Error::PoolCreationError { source: e })?;
 
         Ok(Self {
             pool: Arc::new(pool),
+            last_error,
             schemas: Arc::default(),
         })
     }
@@ -184,10 +326,7 @@ impl OracleConnectionPool {
     }
 
     pub async fn connect_direct(&self) -> Result<OracleConnection> {
-        let conn = Arc::clone(&self.pool)
-            .get_owned()
-            .await
-            .map_err(|e| Error::PoolRunError { source: e })?;
+        let conn = acquire_conn(&self.pool, &self.last_error).await?;
 
         Ok(self.new_connection(conn))
     }
@@ -196,7 +335,7 @@ impl OracleConnectionPool {
 #[async_trait]
 impl
     DbConnectionPool<
-        bb8::PooledConnection<'static, OracleConnectionManager>,
+        bb8::PooledConnection<'static, TrackingOracleManager>,
         oracle::sql_type::OracleType,
     > for OracleConnectionPool
 {
@@ -205,15 +344,15 @@ impl
     ) -> std::result::Result<
         Box<
             dyn DbConnection<
-                bb8::PooledConnection<'static, OracleConnectionManager>,
+                bb8::PooledConnection<'static, TrackingOracleManager>,
                 oracle::sql_type::OracleType,
             >,
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        let conn = Arc::clone(&self.pool).get_owned().await.map_err(|e| {
-            Box::new(Error::PoolRunError { source: e }) as Box<dyn std::error::Error + Send + Sync>
-        })?;
+        let conn = acquire_conn(&self.pool, &self.last_error)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
         Ok(Box::new(self.new_connection(conn)))
     }
