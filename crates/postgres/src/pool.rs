@@ -138,14 +138,16 @@ pub struct ConnectionManager {
     config: Config,
     tls: TlsConnector,
     password_provider: Option<Arc<dyn PasswordProvider>>,
+    last_error: Arc<LastConnectError>,
 }
 
 impl ConnectionManager {
-    fn new(config: Config, tls: TlsConnector) -> Self {
+    fn new(config: Config, tls: TlsConnector, last_error: Arc<LastConnectError>) -> Self {
         Self {
             config,
             tls,
             password_provider: None,
+            last_error,
         }
     }
 
@@ -241,6 +243,26 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
+        self.connect_inner()
+            .await
+            .inspect_err(|e| self.last_error.record(e.to_string()))
+    }
+
+    async fn is_valid(
+        &self,
+        conn: &mut PooledClient,
+    ) -> std::result::Result<(), ConnectionManagerError> {
+        conn.simple_query("").await.map(|_| ())?;
+        Ok(())
+    }
+
+    fn has_broken(&self, conn: &mut PooledClient) -> bool {
+        conn.is_retired() || conn.is_closed()
+    }
+}
+
+impl ConnectionManager {
+    async fn connect_inner(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
         let tls = MakeTlsConnector::new(self.tls.clone());
         let (client, connection) = if let Some(provider) = &self.password_provider {
             let password = provider
@@ -267,18 +289,6 @@ impl bb8::ManageConnection for ConnectionManager {
             runtime: Handle::current(),
             retired: AtomicBool::new(false),
         })
-    }
-
-    async fn is_valid(
-        &self,
-        conn: &mut PooledClient,
-    ) -> std::result::Result<(), ConnectionManagerError> {
-        conn.simple_query("").await.map(|_| ())?;
-        Ok(())
-    }
-
-    fn has_broken(&self, conn: &mut PooledClient) -> bool {
-        conn.is_retired() || conn.is_closed()
     }
 }
 
@@ -445,12 +455,12 @@ impl PostgresConnectionPool {
 
         let join_push_down = get_join_context(&config);
 
-        let mut manager = ConnectionManager::new(config, tls_connector);
+        let last_error = Arc::new(LastConnectError::default());
+        let mut manager = ConnectionManager::new(config, tls_connector, Arc::clone(&last_error));
         if let Some(provider) = password_provider {
             manager = manager.with_password_provider(provider);
         }
-        let last_error = Arc::new(LastConnectError::default());
-        let error_sink = PostgresErrorSink::new(Arc::clone(&last_error));
+        let error_sink = PostgresErrorSink::new();
 
         let mut connection_pool_size = 10; // The BB8 default is 10
         if let Some(pg_pool_size) = params
@@ -768,14 +778,12 @@ async fn acquire_conn(
     }
 }
 
-#[derive(Debug, Clone)]
-struct PostgresErrorSink {
-    last_error: Arc<LastConnectError>,
-}
+#[derive(Debug, Clone, Copy)]
+struct PostgresErrorSink {}
 
 impl PostgresErrorSink {
-    pub fn new(last_error: Arc<LastConnectError>) -> Self {
-        Self { last_error }
+    pub fn new() -> Self {
+        PostgresErrorSink {}
     }
 }
 
@@ -785,13 +793,11 @@ where
     E: std::fmt::Display,
 {
     fn sink(&self, error: E) {
-        let message = error.to_string();
-        tracing::debug!("Postgres Pool Error: {}", message);
-        self.last_error.record(message);
+        tracing::debug!("Postgres Pool Error: {}", error);
     }
 
     fn boxed_clone(&self) -> Box<dyn ErrorSink<E>> {
-        Box::new(self.clone())
+        Box::new(*self)
     }
 }
 
