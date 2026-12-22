@@ -960,4 +960,34 @@ mod tests {
         assert_eq!(config.get_options(), None);
         assert_eq!(config.get_application_name(), None);
     }
+
+    #[tokio::test]
+    async fn last_connect_error_wakes_waiter_and_maps_auth_error() {
+        let tracker = Arc::new(LastConnectError::default());
+        let start_seq = tracker.current_seq();
+
+        let recorder = Arc::clone(&tracker);
+        tokio::spawn(async move {
+            recorder.record(
+                "FATAL (28P01): password authentication failed for user \"alice\"".to_string(),
+                true,
+            );
+        });
+
+        let failure = tracker.wait_since(start_seq).await;
+        let err = map_connect_failure(failure);
+        assert!(matches!(err, Error::InvalidCredentials { .. }), "got {err:?}");
+        assert!(err.to_string().contains("Authentication failed"));
+        assert!(err.to_string().contains("28P01"));
+    }
+
+    #[test]
+    fn map_connect_failure_separates_auth_and_general_errors() {
+        let general = map_connect_failure(ConnectFailure {
+            message: "connection refused".to_string(),
+            is_auth_error: false,
+        });
+        assert!(matches!(general, Error::ConnectionAcquireError { .. }));
+        assert!(general.to_string().contains("connection refused"));
+    }
 }

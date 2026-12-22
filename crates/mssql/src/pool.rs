@@ -482,4 +482,31 @@ mod tests {
         );
         assert_eq!(ado_database_and_user("server=localhost"), (None, None));
     }
+
+    #[tokio::test]
+    async fn last_connect_error_wakes_waiter_and_maps_auth_error() {
+        let tracker = Arc::new(LastConnectError::default());
+        let start_seq = tracker.current_seq();
+
+        let recorder = Arc::clone(&tracker);
+        tokio::spawn(async move {
+            recorder.record("Login failed for user 'sa' (18456)".to_string(), true);
+        });
+
+        let failure = tracker.wait_since(start_seq).await;
+        let err = map_connect_failure(failure);
+        assert!(matches!(err, Error::InvalidCredentials { .. }), "got {err:?}");
+        assert!(err.to_string().contains("Authentication failed"));
+        assert!(err.to_string().contains("18456"));
+    }
+
+    #[test]
+    fn map_connect_failure_separates_auth_and_general_errors() {
+        let general = map_connect_failure(ConnectFailure {
+            message: "network unreachable".to_string(),
+            is_auth_error: false,
+        });
+        assert!(matches!(general, Error::ConnectionAcquireError { .. }));
+        assert!(general.to_string().contains("network unreachable"));
+    }
 }
