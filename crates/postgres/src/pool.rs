@@ -86,6 +86,9 @@ pub enum Error {
 
     #[snafu(display("Task failed to execute on IO runtime.\n{source}"))]
     IoRuntimeError { source: tokio::task::JoinError },
+
+    #[snafu(display("PostgreSQL connection failed.\n{message}"))]
+    ConnectionAcquireError { message: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -282,6 +285,7 @@ impl bb8::ManageConnection for ConnectionManager {
 #[derive(Debug)]
 pub struct PostgresConnectionPool {
     pool: Arc<bb8::Pool<ConnectionManager>>,
+    last_error: Arc<LastConnectError>,
     join_push_down: JoinPushDown,
     unsupported_type_action: UnsupportedTypeAction,
     io_handle: Option<Handle>,
@@ -445,7 +449,8 @@ impl PostgresConnectionPool {
         if let Some(provider) = password_provider {
             manager = manager.with_password_provider(provider);
         }
-        let error_sink = PostgresErrorSink::new();
+        let last_error = Arc::new(LastConnectError::default());
+        let error_sink = PostgresErrorSink::new(Arc::clone(&last_error));
 
         let mut connection_pool_size = 10; // The BB8 default is 10
         if let Some(pg_pool_size) = params
@@ -467,7 +472,7 @@ impl PostgresConnectionPool {
 
         // Verify the pool by executing a simple query
         {
-            let conn = pool.get().await.map_err(map_pool_run_error)?;
+            let conn = acquire_conn(&pool, &last_error).await?;
             conn.execute("SELECT 1", &[])
                 .await
                 .context(ConnectionPoolSnafu)?;
@@ -475,6 +480,7 @@ impl PostgresConnectionPool {
 
         Ok(PostgresConnectionPool {
             pool: Arc::new(pool),
+            last_error,
             join_push_down,
             unsupported_type_action: UnsupportedTypeAction::default(),
             io_handle: None,
@@ -521,13 +527,14 @@ impl PostgresConnectionPool {
     /// Returns an error if there is a problem creating the connection pool.
     pub async fn connect_direct(&self) -> Result<PostgresConnection> {
         let pool = Arc::clone(&self.pool);
+        let last_error = Arc::clone(&self.last_error);
         let conn = if let Some(handle) = &self.io_handle {
             handle
-                .spawn(async move { pool.get_owned().await.map_err(map_pool_run_error) })
+                .spawn(async move { acquire_conn(&pool, &last_error).await })
                 .await
                 .context(IoRuntimeSnafu)??
         } else {
-            pool.get_owned().await.map_err(map_pool_run_error)?
+            acquire_conn(&pool, &last_error).await?
         };
         Ok(self.new_connection(conn))
     }
@@ -691,12 +698,84 @@ fn parse_certs(buf: &[u8]) -> Result<Vec<Certificate>> {
         .context(FailedToLoadCertSnafu)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PostgresErrorSink {}
+#[derive(Debug)]
+struct LastConnectError {
+    state: std::sync::Mutex<Option<(u64, String)>>,
+    seq: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for LastConnectError {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl LastConnectError {
+    fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn record(&self, message: String) {
+        let next = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = Some((next, message));
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn latest_since(&self, start_seq: u64) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|(seq, _)| *seq > start_seq)
+            .map(|(_, msg)| msg.clone())
+    }
+
+    async fn wait_since(&self, start_seq: u64) -> String {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(msg) = self.latest_since(start_seq) {
+                return msg;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn acquire_conn(
+    pool: &bb8::Pool<ConnectionManager>,
+    last_error: &LastConnectError,
+) -> Result<bb8::PooledConnection<'static, ConnectionManager>> {
+    let start_seq = last_error.current_seq();
+    tokio::select! {
+        res = pool.get_owned() => match res {
+            Ok(conn) => Ok(conn),
+            Err(bb8::RunError::TimedOut) => {
+                if let Some(message) = last_error.latest_since(start_seq) {
+                    Err(Error::ConnectionAcquireError { message })
+                } else {
+                    Err(map_pool_run_error(bb8::RunError::TimedOut))
+                }
+            }
+            Err(e) => Err(map_pool_run_error(e)),
+        },
+        message = last_error.wait_since(start_seq) => Err(Error::ConnectionAcquireError { message }),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PostgresErrorSink {
+    last_error: Arc<LastConnectError>,
+}
 
 impl PostgresErrorSink {
-    pub fn new() -> Self {
-        PostgresErrorSink {}
+    pub fn new(last_error: Arc<LastConnectError>) -> Self {
+        Self { last_error }
     }
 }
 
@@ -706,11 +785,13 @@ where
     E: std::fmt::Display,
 {
     fn sink(&self, error: E) {
-        tracing::debug!("Postgres Pool Error: {}", error);
+        let message = error.to_string();
+        tracing::debug!("Postgres Pool Error: {}", message);
+        self.last_error.record(message);
     }
 
     fn boxed_clone(&self) -> Box<dyn ErrorSink<E>> {
-        Box::new(*self)
+        Box::new(self.clone())
     }
 }
 
@@ -731,13 +812,14 @@ impl
         Box<dyn std::error::Error + Send + Sync>,
     > {
         let pool = Arc::clone(&self.pool);
+        let last_error = Arc::clone(&self.last_error);
         let conn = if let Some(handle) = &self.io_handle {
             handle
-                .spawn(async move { pool.get_owned().await.map_err(map_pool_run_error) })
+                .spawn(async move { acquire_conn(&pool, &last_error).await })
                 .await
                 .context(IoRuntimeSnafu)??
         } else {
-            let get_conn = async || pool.get_owned().await.map_err(map_pool_run_error);
+            let get_conn = async || acquire_conn(&pool, &last_error).await;
             run_async_with_tokio(get_conn).await?
         };
         Ok(Box::new(
